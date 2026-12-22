@@ -306,9 +306,11 @@ export default function Products() {
         setSuccess(`Updated "${form.product_name}" in Supabase.`);
       } else {
         await createProduct(form);
-        setSuccess(`Saved "${form.product_name}" (${currency}${Number(form.selling_price).toFixed(2)}) immediately to Supabase!`);
+        setSuccess(`Saved "${form.product_name}" (${currency}${Number(form.selling_price).toFixed(2)}) to Supabase!`);
       }
       playScanBeep();
+      setForm(EMPTY_FORM);
+      setLookupBadge(null);
       setShowModal(false);
       await loadData();
       if (scanNextAfter) {
@@ -655,7 +657,12 @@ export default function Products() {
                   </button>
                 )}
                 <button type="submit" className="btn rr-btn-primary flex-fill" disabled={saving}>
-                  {saving ? 'Saving…' : editing ? 'Save Changes' : 'Save Product'}
+                  {saving ? (
+                    <>
+                      <span className="spinner-border spinner-border-sm me-2" />
+                      Saving…
+                    </>
+                  ) : editing ? 'Save Changes' : 'Save Product'}
                 </button>
               </div>
             </form>

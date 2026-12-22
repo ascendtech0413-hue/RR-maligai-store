@@ -320,14 +320,24 @@ body {
 }
 
 .thermal-receipt-title {
-  font-size: 1.25em;
-  font-weight: 800;
+  font-size: 1.55em;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  line-height: 1.15;
+  text-transform: uppercase;
+  margin-bottom: 2px;
+}
+
+.thermal-bill-no {
+  font-size: 1.2em;
+  font-weight: 900;
   letter-spacing: 0.04em;
+  margin: 2px 0;
 }
 
 .thermal-divider {
   border-top: 1px dashed #000;
-  margin: 6px 0;
+  margin: 5px 0;
 }
 
 .thermal-meta-row,
@@ -336,33 +346,60 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
-  gap: 6px;
+  gap: 4px;
 }
 
-.thermal-item-name {
-  font-weight: 700;
+.thermal-item-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+}
+
+.thermal-item-row .col-item {
+  flex: 1;
+  min-width: 0;
   word-break: break-word;
   overflow-wrap: anywhere;
-  margin-top: 3px;
+  font-weight: 600;
 }
 
-.thermal-item-cols {
+.thermal-item-row .col-qty {
+  width: 24%;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.thermal-item-row .col-amt {
+  width: 30%;
+  text-align: right;
+  flex-shrink: 0;
+  font-weight: 700;
+}
+
+.thermal-total-box {
+  border-top: 2px solid #000;
+  border-bottom: 2px solid #000;
+  padding: 5px 2px;
+  margin: 5px 0;
+  text-align: center;
+}
+
+.thermal-total-label {
+  font-size: 0.95em;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.thermal-total-amount {
+  font-size: 1.85em;
+  font-weight: 900;
+  letter-spacing: 0.02em;
+  line-height: 1.15;
   font-variant-numeric: tabular-nums;
-}
-
-.thermal-item-cols .col-qty {
-  width: 32%;
-  text-align: left;
-}
-
-.thermal-item-cols .col-rate {
-  width: 32%;
-  text-align: right;
-}
-
-.thermal-item-cols .col-amt {
-  width: 36%;
-  text-align: right;
 }
 
 .thermal-grand-total {

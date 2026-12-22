@@ -53,6 +53,7 @@ function buildCsv(headers, rows) {
 router.post('/sales', requireSupabaseAuth, requireRole('cashier', 'admin'), async (req, res, next) => {
   try {
     const {
+      idempotency_key,
       invoice_id,
       items,
       discount_amount = 0,
@@ -60,9 +61,9 @@ router.post('/sales', requireSupabaseAuth, requireRole('cashier', 'admin'), asyn
       payments = []
     } = req.body || {};
 
-    const cleanInvoiceId = String(invoice_id || '').trim().toUpperCase();
-    if (!cleanInvoiceId || cleanInvoiceId.length < 5 || !/^[A-Z0-9-]+$/.test(cleanInvoiceId)) {
-      return res.status(400).json({ success: false, message: 'A valid unique Invoice ID is required.' });
+    const cleanIdempotencyKey = String(idempotency_key || invoice_id || '').trim();
+    if (!cleanIdempotencyKey || cleanIdempotencyKey.length < 8) {
+      return res.status(400).json({ success: false, message: 'A valid unique idempotency_key is required.' });
     }
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ success: false, message: 'Cart is empty.' });
@@ -211,11 +212,11 @@ router.post('/sales', requireSupabaseAuth, requireRole('cashier', 'admin'), asyn
     const changeAmount = totalTendered.minus(grandTotalDec).toDecimalPlaces(2);
     const { dateStr, timeStr } = formatDateTimeIST(new Date());
 
-    // Submit to Google Apps Script (the ONLY permanent sales record!)
+    // Submit to Google Apps Script (atomically assigns daily Bill Serial Number + Invoice ID under LockService)
     const sheetsResult = await callAppsScriptPost({
       action: 'createSale',
       sale: {
-        invoice_id: cleanInvoiceId,
+        idempotency_key: cleanIdempotencyKey,
         date: dateStr,
         time: timeStr,
         cashier_name: req.user.full_name,
@@ -339,12 +340,41 @@ router.get('/dashboard/summary', requireSupabaseAuth, requireRole('admin'), asyn
         total_products: activeProducts.length,
         low_stock_count: activeProducts.filter((p) => Number(p.stock_quantity) <= Number(p.low_stock_limit)).length
       },
+      bill_sequence: sheetsResp.bill_sequence || null,
       weekly_chart: sheetsResp.weekly_chart || [],
       top_products: sheetsResp.top_products || [],
       recent_sales: sheetsResp.recent_sales || [],
       low_stock_products: lowStockProducts
     });
   } catch (err) {
+    return next(err);
+  }
+});
+
+// GET /api/bill-sequence — admin only (reads Settings / Sequence + recent Audit Log from Google Sheets)
+router.get('/bill-sequence', requireSupabaseAuth, requireRole('admin'), async (req, res, next) => {
+  try {
+    const data = await callAppsScriptGet('billSequence');
+    return res.json(data);
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ success: false, message: err.message });
+    return next(err);
+  }
+});
+
+// POST /api/bill-sequence/reset — admin only (safe reset blocked by Apps Script if bills exist today)
+router.post('/bill-sequence/reset', requireSupabaseAuth, requireRole('admin'), async (req, res, next) => {
+  try {
+    const reason = String(req.body?.reason || 'Manual reset from Admin Dashboard').trim().slice(0, 200);
+    const adminIdentity = `${req.user.full_name} (${req.user.email})`;
+    const data = await callAppsScriptPost({
+      action: 'resetBillSequence',
+      admin_identity: adminIdentity,
+      reason
+    });
+    return res.json(data);
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ success: false, message: err.message });
     return next(err);
   }
 });

@@ -33,13 +33,14 @@ export default function Billing() {
   const [feedback, setFeedback] = useState(null);
   const [unknownBarcode, setUnknownBarcode] = useState(null);
   const [submitting, setSubmitting] = useState(false);
-  const [failedInvoiceId, setFailedInvoiceId] = useState(null);
+  const [failedRetryKey, setFailedRetryKey] = useState(null);
   const [completedSale, setCompletedSale] = useState(null);
   const [stockWarning, setStockWarning] = useState(null);
   const [printStatus, setPrintStatus] = useState(null);
 
-  // One stable unique Invoice ID per active cart — preserved across retries to prevent duplicates!
-  const invoiceIdRef = useRef(generateInvoiceId('RR'));
+  // Unique idempotency key per active cart — actual sequential Bill No (0001, 0002...)
+  // is allocated atomically by Google Apps Script ONLY when finalizing the bill.
+  const idempotencyKeyRef = useRef(generateInvoiceId('KEY'));
 
   const totals = useMemo(
     () => calcCartTotals(cart, { discountType, discountValue: discountValue || 0 }),
@@ -156,8 +157,8 @@ export default function Billing() {
     setUpiConfirmed(false);
     setUpiRef('');
     setUnknownBarcode(null);
-    setFailedInvoiceId(null);
-    invoiceIdRef.current = generateInvoiceId('RR');
+    setFailedRetryKey(null);
+    idempotencyKeyRef.current = generateInvoiceId('KEY');
   };
 
   const buildPaymentsPayload = () => {
@@ -217,7 +218,7 @@ export default function Billing() {
     }
 
     const payload = {
-      invoice_id: invoiceIdRef.current,
+      idempotency_key: idempotencyKeyRef.current,
       items: cart.map((item) => ({
         product_id: item.product_id,
         barcode: item.barcode,
@@ -230,6 +231,7 @@ export default function Billing() {
     };
 
     setSubmitting(true);
+    setFeedback(null);
     setPrintStatus(null);
     setStockWarning(null);
     try {
@@ -239,7 +241,7 @@ export default function Billing() {
       }
 
       // Only clear cart & failed queue AFTER confirmed save in Google Sheets!
-      await removeFailedSubmission(payload.invoice_id).catch(() => {});
+      await removeFailedSubmission(payload.idempotency_key).catch(() => {});
       setCompletedSale(data.invoice);
       setStockWarning(data.stock_warning || null);
       resetCartForNextCustomer();
@@ -249,18 +251,18 @@ export default function Billing() {
       setPrintStatus(
         pRes.dispatched
           ? { type: 'info', message: pRes.message }
-          : { type: 'error', message: pRes.error || 'Printing failed. Invoice is saved — tap Reprint Receipt.' }
+          : { type: 'error', message: pRes.error || 'Printing failed. Invoice is saved — tap Reprint Bill.' }
       );
     } catch (err) {
       playErrorTone();
       const msg = getApiErrorMessage(err, 'Failed to save bill to Google Sheets. Cart NOT cleared.');
-      // Preserve exact Invoice ID for safe retry!
-      setFailedInvoiceId(invoiceIdRef.current);
-      await saveFailedSubmission(payload, msg).catch(() => {});
+      // Preserve exact idempotency key so retrying NEVER creates a duplicate bill number!
+      setFailedRetryKey(idempotencyKeyRef.current);
+      await saveFailedSubmission({ ...payload, invoice_id: idempotencyKeyRef.current }, msg).catch(() => {});
       setFeedback({
         type: 'error',
         sticky: true,
-        message: `${msg} (Cart preserved · Invoice ID: ${invoiceIdRef.current})`
+        message: `${msg} (Cart preserved — retrying keeps the exact same transaction.)`
       });
     } finally {
       setSubmitting(false);
@@ -350,22 +352,22 @@ export default function Billing() {
             {submitting ? (
               <>
                 <span className="spinner-border spinner-border-sm" />
-                SAVING TO GOOGLE SHEETS…
+                Processing Bill…
               </>
             ) : (
               <>
                 <i className="bi bi-printer-fill fs-5" />
                 <span>
-                  {failedInvoiceId ? `RETRY BILL (${failedInvoiceId})` : 'PRINT BILL'}
+                  {failedRetryKey ? 'RETRY BILL' : 'PRINT BILL'}
                   {cart.length > 0 ? ` · ${formatMoney(totals.grandTotal, currency)}` : ''}
                 </span>
               </>
             )}
           </button>
 
-          {failedInvoiceId && (
+          {failedRetryKey && (
             <div className="text-center small text-danger fw-semibold">
-              Previous save failed — retrying keeps Invoice ID <code>{failedInvoiceId}</code> so no duplicate is created.
+              Previous save failed — retrying reuses the exact same transaction key so no duplicate bill number is created.
             </div>
           )}
           {!isOnline && (

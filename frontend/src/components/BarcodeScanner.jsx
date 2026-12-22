@@ -502,8 +502,17 @@ export default function BarcodeScanner({
               <i className={`bi ${torchOn ? 'bi-lightning-charge-fill' : 'bi-lightning'}`} />
             </button>
           )}
-          <button type="button" onClick={onClose} className="btn btn-light btn-sm fw-bold rounded-3 px-3">
-            Close
+          <button
+            type="button"
+            onClick={() => {
+              activeRunIdRef.current += 1;
+              stopAllMedia();
+              onCloseRef.current?.();
+            }}
+            className="btn btn-success fw-bold rounded-3 px-4"
+            style={{ minHeight: 42, minWidth: 84, fontSize: '0.95rem' }}
+          >
+            DONE
           </button>
         </div>
       </div>

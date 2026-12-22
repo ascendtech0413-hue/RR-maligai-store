@@ -9,6 +9,10 @@ export default function PrintReceipt({ sale, settings, isReprint = false, stockW
 
   if (!sale) return null;
 
+  const invoiceId = sale.invoice_id || sale.invoice_number || '';
+  const billSerial = sale.bill_serial_number || (String(invoiceId).match(/-(\d{4})$/)?.[1] ?? '');
+  const printFailed = printFeedback?.type === 'error';
+
   const handlePrint = async () => {
     setPrinting(true);
     setPrintFeedback(null);
@@ -17,7 +21,7 @@ export default function PrintReceipt({ sale, settings, isReprint = false, stockW
     setPrintFeedback(
       result.dispatched
         ? { type: 'info', message: result.message }
-        : { type: 'error', message: result.error || 'Printer could not be opened. Invoice is saved in Google Sheets.' }
+        : { type: 'error', message: result.error || 'Printer could not be opened. Sale is saved — tap Reprint Bill.' }
     );
   };
 
@@ -33,11 +37,13 @@ export default function PrintReceipt({ sale, settings, isReprint = false, stockW
             <div className="modal-header border-bottom-0 pb-2">
               <div>
                 <h5 className="modal-title fw-bold mb-0">
-                  {isReprint ? 'Reprint Customer Receipt' : 'Sale Saved in Google Sheets'}
+                  {isReprint
+                    ? `Reprint Bill${billSerial ? ` #${billSerial}` : ''}`
+                    : `Bill${billSerial ? ` #${billSerial}` : ''} Completed`}
                 </h5>
                 <div className="small text-muted">
-                  Invoice: <strong>{sale.invoice_id || sale.invoice_number}</strong>
-                  {isReprint && ' (No new sale submitted)'}
+                  Invoice ID: <strong>{invoiceId}</strong>
+                  {isReprint && ' (No new bill number created)'}
                 </div>
               </div>
               <button type="button" className="btn-close" onClick={onClose} aria-label="Close" />
@@ -47,7 +53,7 @@ export default function PrintReceipt({ sale, settings, isReprint = false, stockW
               {!isReprint && (
                 <div className="alert alert-success small py-2 mb-2">
                   <i className="bi bi-check-circle-fill me-1" />
-                  Confirmed & saved to Google Sheets (Daily Sales, Sales Items & Payments).
+                  Bill saved securely in Google Sheets.
                 </div>
               )}
 
@@ -59,8 +65,9 @@ export default function PrintReceipt({ sale, settings, isReprint = false, stockW
               )}
 
               {printFeedback && (
-                <div className={`alert small py-2 mb-2 ${printFeedback.type === 'error' ? 'alert-danger' : 'alert-info'}`}>
-                  {printFeedback.message}
+                <div className={`alert small py-2 mb-2 fw-semibold ${printFailed ? 'alert-danger' : 'alert-info'}`}>
+                  {printFailed && <i className="bi bi-printer me-1" />}
+                  {printFailed ? `Print Failed – Reprint Bill (${printFeedback.message})` : printFeedback.message}
                 </div>
               )}
 
@@ -89,12 +96,27 @@ export default function PrintReceipt({ sale, settings, isReprint = false, stockW
             </div>
 
             <div className="modal-footer d-flex gap-2">
-              <button type="button" className="btn btn-outline-secondary flex-fill rounded-3" onClick={onClose}>
+              <button type="button" className="btn btn-outline-secondary flex-fill rounded-3" style={{ minHeight: 46 }} onClick={onClose}>
                 {isReprint ? 'Close' : 'Next Customer'}
               </button>
-              <button type="button" className="btn rr-btn-primary flex-fill" onClick={handlePrint} disabled={printing}>
-                <i className="bi bi-printer-fill me-2" />
-                {printing ? 'Opening Print…' : isReprint ? 'Reprint Receipt' : 'Print Receipt'}
+              <button
+                type="button"
+                className={`btn flex-fill fw-bold rounded-3 ${printFailed ? 'btn-danger' : 'rr-btn-primary'}`}
+                style={{ minHeight: 46 }}
+                onClick={handlePrint}
+                disabled={printing}
+              >
+                {printing ? (
+                  <>
+                    <span className="spinner-border spinner-border-sm me-2" />
+                    Opening Print…
+                  </>
+                ) : (
+                  <>
+                    <i className="bi bi-printer-fill me-2" />
+                    {printFailed ? 'Print Failed – Reprint Bill' : isReprint ? 'Reprint Bill' : 'Print Receipt'}
+                  </>
+                )}
               </button>
             </div>
           </div>

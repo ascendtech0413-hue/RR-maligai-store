@@ -152,7 +152,12 @@ export default function SalesHistory() {
               <tbody>
                 {sales.map((sale) => (
                   <tr key={sale.invoice_id}>
-                    <td className="fw-bold">{sale.invoice_id}</td>
+                    <td>
+                      {sale.bill_serial_number && (
+                        <div className="fw-bolder text-success">#{sale.bill_serial_number}</div>
+                      )}
+                      <div className="fw-semibold" style={{ fontSize: '0.78rem' }}>{sale.invoice_id}</div>
+                    </td>
                     <td>
                       <div>{sale.date}</div>
                       <div className="text-muted">{sale.time}</div>

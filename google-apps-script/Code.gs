@@ -1,25 +1,25 @@
 /**
  * RR Maligai Store – Sales Management
- * Google Apps Script Web App Integration
+ * Google Apps Script Web App Integration (v2 — Daily Bill Serial Numbering & Audit Log)
  *
- * SETUP:
- * 1. Create a Google Spreadsheet named: "RR Maligai Store – Sales Management"
- * 2. Open Extensions -> Apps Script and paste this entire file.
- * 3. In Project Settings -> Script Properties, add:
- *      APP_SECRET = <strong random secret matching backend/.env GOOGLE_APPS_SCRIPT_SECRET>
- * 4. Deploy -> New deployment -> Web app
- *      Execute as: Me
- *      Who has access: Anyone
- * 5. Copy the Web App URL into backend/.env as GOOGLE_APPS_SCRIPT_WEB_APP_URL.
+ * TIMEZONE: Asia/Kolkata (business date for automatic daily reset to 0001)
  *
- * Never paste APP_SECRET into frontend code.
+ * SETUP / UPDATE:
+ * 1. Open spreadsheet: "RR Maligai Store – Sales Management"
+ * 2. Extensions -> Apps Script -> replace Code.gs with this file -> Save.
+ * 3. Deploy -> Manage deployments -> Edit (pencil) -> Version: "New version" -> Deploy.
+ *    (Existing APP_SECRET Script Property and /exec URL remain unchanged.)
  */
+
+var TIMEZONE = 'Asia/Kolkata';
 
 var SHEET_DAILY_SALES = 'Daily Sales';
 var SHEET_SALES_ITEMS = 'Sales Items';
 var SHEET_PAYMENTS = 'Payments';
 var SHEET_DAILY_REPORTS = 'Daily Reports';
 var SHEET_MONTHLY_REPORTS = 'Monthly Reports';
+var SHEET_SEQUENCE = 'Settings / Sequence';
+var SHEET_AUDIT_LOG = 'Audit Log';
 
 var HEADERS_DAILY_SALES = [
   'Invoice ID',
@@ -33,7 +33,10 @@ var HEADERS_DAILY_SALES = [
   'Cash Amount',
   'UPI Amount',
   'Item Count',
-  'Transaction Status'
+  'Transaction Status',
+  'Bill Serial Number',
+  'Business Date',
+  'Idempotency Key'
 ];
 
 var HEADERS_SALES_ITEMS = [
@@ -56,6 +59,22 @@ var HEADERS_PAYMENTS = [
   'Payment Date'
 ];
 
+var HEADERS_SEQUENCE = [
+  'Business Date',
+  'Last Issued Serial Number',
+  'Last Reset Date',
+  'Last Reset By'
+];
+
+var HEADERS_AUDIT_LOG = [
+  'Action',
+  'Previous Number',
+  'New Number',
+  'Date and Time',
+  'Admin Identity',
+  'Reason'
+];
+
 function jsonOutput(obj) {
   return ContentService
     .createTextOutput(JSON.stringify(obj))
@@ -71,16 +90,12 @@ function verifySecret(provided) {
   if (!expected) {
     throw new Error('APP_SECRET Script Property is not configured.');
   }
-  if (!provided || String(provided) !== String(expected)) {
-    return false;
-  }
-  return true;
+  return Boolean(provided && String(provided) === String(expected));
 }
 
 function safeCell(val) {
   if (val === null || val === undefined) return '';
   var s = String(val);
-  // Prevent formula injection in Google Sheets
   if (/^[=+\-@\t\r]/.test(s)) {
     return "'" + s;
   }
@@ -91,28 +106,74 @@ function round2(n) {
   return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 }
 
+function padSerial(num) {
+  var n = Math.max(0, Math.floor(Number(num) || 0));
+  var s = String(n);
+  while (s.length < 4) s = '0' + s;
+  return s;
+}
+
+function getTodayIST() {
+  return Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd');
+}
+
+function getDateTimeIST() {
+  return Utilities.formatDate(new Date(), TIMEZONE, 'dd-MM-yyyy hh:mm a');
+}
+
+function getTime12hIST() {
+  return Utilities.formatDate(new Date(), TIMEZONE, 'hh:mm a');
+}
+
+function normalizeDateKey(val) {
+  if (!val) return '';
+  if (val instanceof Date) {
+    return Utilities.formatDate(val, TIMEZONE, 'yyyy-MM-dd');
+  }
+  return String(val).trim().slice(0, 10);
+}
+
 function getOrCreateSheet(ss, name, headers) {
   var sheet = ss.getSheetByName(name);
   if (!sheet) {
     sheet = ss.insertSheet(name);
   }
-  if (headers && sheet.getLastRow() === 0) {
-    sheet.appendRow(headers);
-    sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
+  if (headers) {
+    if (sheet.getLastRow() === 0) {
+      sheet.appendRow(headers);
+      sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
+    } else {
+      // Non-destructively ensure any newly added trailing headers exist
+      var existingCols = sheet.getLastColumn();
+      var headerRow = sheet.getRange(1, 1, 1, Math.max(existingCols, headers.length)).getValues()[0];
+      var changed = false;
+      for (var c = 0; c < headers.length; c++) {
+        if (!headerRow[c]) {
+          headerRow[c] = headers[c];
+          changed = true;
+        }
+      }
+      if (changed) {
+        sheet.getRange(1, 1, 1, headers.length).setValues([headerRow]).setFontWeight('bold');
+      }
+    }
   }
   return sheet;
 }
 
 function ensureAllSheets() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
-  return {
+  var obj = {
     ss: ss,
     dailySales: getOrCreateSheet(ss, SHEET_DAILY_SALES, HEADERS_DAILY_SALES),
     salesItems: getOrCreateSheet(ss, SHEET_SALES_ITEMS, HEADERS_SALES_ITEMS),
     payments: getOrCreateSheet(ss, SHEET_PAYMENTS, HEADERS_PAYMENTS),
     dailyReports: getOrCreateSheet(ss, SHEET_DAILY_REPORTS, null),
-    monthlyReports: getOrCreateSheet(ss, SHEET_MONTHLY_REPORTS, null)
+    monthlyReports: getOrCreateSheet(ss, SHEET_MONTHLY_REPORTS, null),
+    sequence: getOrCreateSheet(ss, SHEET_SEQUENCE, HEADERS_SEQUENCE),
+    auditLog: getOrCreateSheet(ss, SHEET_AUDIT_LOG, HEADERS_AUDIT_LOG)
   };
+  return obj;
 }
 
 function readObjects(sheet) {
@@ -127,7 +188,7 @@ function readObjects(sheet) {
     for (var j = 0; j < headers.length; j++) {
       var cellVal = row[j];
       if (cellVal instanceof Date) {
-        obj[headers[j]] = Utilities.formatDate(cellVal, 'Asia/Kolkata', 'yyyy-MM-dd');
+        obj[headers[j]] = Utilities.formatDate(cellVal, TIMEZONE, 'yyyy-MM-dd');
       } else {
         obj[headers[j]] = cellVal;
       }
@@ -137,16 +198,121 @@ function readObjects(sheet) {
   return rows;
 }
 
-function normalizeDateKey(val) {
-  if (!val) return '';
-  if (val instanceof Date) {
-    return Utilities.formatDate(val, 'Asia/Kolkata', 'yyyy-MM-dd');
-  }
-  return String(val).trim().slice(0, 10);
+function appendAuditLog(sheets, action, prevNum, newNum, adminIdentity, reason) {
+  sheets.auditLog.appendRow([
+    safeCell(action),
+    prevNum !== null && prevNum !== undefined ? padSerial(prevNum) : '',
+    newNum !== null && newNum !== undefined ? padSerial(newNum) : '',
+    getDateTimeIST(),
+    safeCell(adminIdentity || 'SYSTEM'),
+    safeCell(reason || '')
+  ]);
 }
 
-function getTodayIST() {
-  return Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd');
+function getTodaySalesStats(sheets, todayKey) {
+  var sales = readObjects(sheets.dailySales);
+  var count = 0;
+  var maxSerial = 0;
+  for (var i = 0; i < sales.length; i++) {
+    var s = sales[i];
+    var bDate = normalizeDateKey(s['Business Date'] || s['Date']);
+    if (bDate === todayKey) {
+      count += 1;
+      var ser = parseInt(String(s['Bill Serial Number'] || '').replace(/^0+/, '') || '0', 10);
+      if (!isNaN(ser) && ser > maxSerial) {
+        maxSerial = ser;
+      }
+    }
+  }
+  // If existing bills today didn't have serials populated yet, protect against collision by using count
+  if (count > maxSerial) {
+    maxSerial = count;
+  }
+  return { billsToday: count, maxSerialToday: maxSerial };
+}
+
+/**
+ * Reads & auto-rolls over Settings / Sequence for Asia/Kolkata business date.
+ * Must be called while holding LockService script lock when mutating.
+ */
+function ensureSequenceForToday(sheets, allowWriteRollover) {
+  var today = getTodayIST();
+  var stats = getTodaySalesStats(sheets, today);
+  var lastRow = sheets.sequence.getLastRow();
+
+  if (lastRow < 2) {
+    var initRow = [today, stats.maxSerialToday, '', 'SYSTEM'];
+    if (allowWriteRollover) {
+      sheets.sequence.getRange(2, 1, 1, 4).setValues([initRow]);
+    }
+    return {
+      business_date: today,
+      last_serial_number: stats.maxSerialToday,
+      last_reset_date: '',
+      last_reset_by: 'SYSTEM',
+      bills_today: stats.billsToday
+    };
+  }
+
+  var row = sheets.sequence.getRange(2, 1, 1, 4).getValues()[0];
+  var storedDate = normalizeDateKey(row[0]);
+  var storedLast = parseInt(row[1], 10) || 0;
+  var storedResetDate = row[2] ? String(row[2]) : '';
+  var storedResetBy = row[3] ? String(row[3]) : '';
+
+  if (storedDate !== today) {
+    var resetStamp = getDateTimeIST();
+    var rolledSerial = stats.maxSerialToday; // 0 on a fresh day
+    if (allowWriteRollover) {
+      sheets.sequence.getRange(2, 1, 1, 4).setValues([[today, rolledSerial, resetStamp, 'AUTO_DAILY_RESET']]);
+      appendAuditLog(
+        sheets,
+        'AUTO_DAILY_RESET',
+        storedLast,
+        rolledSerial,
+        'SYSTEM (Asia/Kolkata)',
+        'Automatic new business day rollover from ' + (storedDate || 'unset') + ' to ' + today
+      );
+    }
+    return {
+      business_date: today,
+      last_serial_number: rolledSerial,
+      last_reset_date: resetStamp,
+      last_reset_by: 'AUTO_DAILY_RESET',
+      bills_today: stats.billsToday
+    };
+  }
+
+  // Defense in depth: never fall behind actual rows present in Daily Sales for today
+  var effectiveLast = Math.max(storedLast, stats.maxSerialToday);
+  if (allowWriteRollover && effectiveLast !== storedLast) {
+    sheets.sequence.getRange(2, 2).setValue(effectiveLast);
+  }
+
+  return {
+    business_date: today,
+    last_serial_number: effectiveLast,
+    last_reset_date: storedResetDate,
+    last_reset_by: storedResetBy,
+    bills_today: stats.billsToday
+  };
+}
+
+function formatSequenceResponse(seq) {
+  var nextNum = seq.last_serial_number + 1;
+  return {
+    business_date: seq.business_date,
+    timezone: TIMEZONE,
+    last_serial_number: seq.last_serial_number,
+    formatted_last_serial: padSerial(seq.last_serial_number),
+    next_serial_number: nextNum,
+    next_bill_number: padSerial(nextNum),
+    next_invoice_preview: 'RR-' + seq.business_date.replace(/-/g, '') + '-' + padSerial(nextNum),
+    bills_today: seq.bills_today,
+    last_reset_date: seq.last_reset_date || 'Never',
+    last_reset_by: seq.last_reset_by || '—',
+    can_reset: seq.bills_today === 0
+  };
 }
 
 function rebuildReports(sheets) {
@@ -162,8 +328,8 @@ function rebuildReports(sheets) {
   for (var i = 0; i < sales.length; i++) {
     var s = sales[i];
     if (String(s['Transaction Status'] || 'COMPLETED') !== 'COMPLETED') continue;
-    var d = normalizeDateKey(s['Date']);
-    var m = d.slice(0, 7); // YYYY-MM
+    var d = normalizeDateKey(s['Business Date'] || s['Date']);
+    var m = d.slice(0, 7);
     var cashier = String(s['Cashier Name'] || 'Unknown');
     var total = Number(s['Grand Total'] || 0);
     var discount = Number(s['Discount'] || 0);
@@ -219,7 +385,6 @@ function rebuildReports(sheets) {
     monthlyProductMap[mpKey].revenue = round2(monthlyProductMap[mpKey].revenue + Number(it['Item Total'] || 0));
   }
 
-  // Write Sheet 4: Daily Reports
   var dailyKeys = Object.keys(dailyMap).sort().reverse();
   var dailyRows = [
     ['RR MALIGAI STORE - DAILY REPORTS'],
@@ -244,7 +409,6 @@ function rebuildReports(sheets) {
     })
   );
 
-  // Write Sheet 5: Monthly Reports
   var monthKeys = Object.keys(monthlyMap).sort().reverse();
   var monthRows = [
     ['RR MALIGAI STORE - MONTHLY REPORTS'],
@@ -284,9 +448,13 @@ function buildSalesWithDetails(sheets, filterFn) {
   var sales = readObjects(sheets.dailySales);
   var filtered = filterFn ? sales.filter(filterFn) : sales;
   return filtered.reverse().map(function (s) {
+    var rawSerial = s['Bill Serial Number'];
+    var billSerial = rawSerial !== '' && rawSerial !== undefined ? padSerial(rawSerial) : '';
     return {
       invoice_id: String(s['Invoice ID']),
       invoice_number: String(s['Invoice ID']),
+      bill_serial_number: billSerial,
+      business_date: normalizeDateKey(s['Business Date'] || s['Date']),
       date: normalizeDateKey(s['Date']),
       time: String(s['Time'] || ''),
       cashier_name: String(s['Cashier Name'] || ''),
@@ -303,18 +471,8 @@ function buildSalesWithDetails(sheets, filterFn) {
   });
 }
 
-function getInvoiceById(sheets, invoiceId) {
-  var target = String(invoiceId || '').trim().toUpperCase();
-  var sales = readObjects(sheets.dailySales);
-  var found = null;
-  for (var i = 0; i < sales.length; i++) {
-    if (String(sales[i]['Invoice ID']).trim().toUpperCase() === target) {
-      found = sales[i];
-      break;
-    }
-  }
-  if (!found) return null;
-
+function formatInvoiceObject(sheets, found) {
+  var target = String(found['Invoice ID']).trim().toUpperCase();
   var allItems = readObjects(sheets.salesItems);
   var items = allItems
     .filter(function (it) { return String(it['Invoice ID']).trim().toUpperCase() === target; })
@@ -342,9 +500,13 @@ function getInvoiceById(sheets, invoiceId) {
       };
     });
 
+  var rawSerial = found['Bill Serial Number'];
+  var billSerial = rawSerial !== '' && rawSerial !== undefined ? padSerial(rawSerial) : '';
   return {
     invoice_id: String(found['Invoice ID']),
     invoice_number: String(found['Invoice ID']),
+    bill_serial_number: billSerial,
+    business_date: normalizeDateKey(found['Business Date'] || found['Date']),
     date: normalizeDateKey(found['Date']),
     time: String(found['Time'] || ''),
     cashier_name: String(found['Cashier Name'] || ''),
@@ -362,11 +524,34 @@ function getInvoiceById(sheets, invoiceId) {
   };
 }
 
+function getInvoiceById(sheets, invoiceId) {
+  var target = String(invoiceId || '').trim().toUpperCase();
+  var sales = readObjects(sheets.dailySales);
+  for (var i = 0; i < sales.length; i++) {
+    if (String(sales[i]['Invoice ID']).trim().toUpperCase() === target) {
+      return formatInvoiceObject(sheets, sales[i]);
+    }
+  }
+  return null;
+}
+
+function findInvoiceByIdempotencyKey(sheets, idemKey) {
+  if (!idemKey) return null;
+  var target = String(idemKey).trim();
+  var sales = readObjects(sheets.dailySales);
+  for (var i = 0; i < sales.length; i++) {
+    if (String(sales[i]['Idempotency Key'] || '').trim() === target) {
+      return formatInvoiceObject(sheets, sales[i]);
+    }
+  }
+  return null;
+}
+
 function buildReportData(sheets, period, startDate, endDate) {
   var today = getTodayIST();
   var nowDate = new Date();
-  var weekStart = Utilities.formatDate(new Date(nowDate.getTime() - 6 * 86400000), 'Asia/Kolkata', 'yyyy-MM-dd');
-  var monthStart = Utilities.formatDate(new Date(nowDate.getTime() - 29 * 86400000), 'Asia/Kolkata', 'yyyy-MM-dd');
+  var weekStart = Utilities.formatDate(new Date(nowDate.getTime() - 6 * 86400000), TIMEZONE, 'yyyy-MM-dd');
+  var monthStart = Utilities.formatDate(new Date(nowDate.getTime() - 29 * 86400000), TIMEZONE, 'yyyy-MM-dd');
 
   var from = startDate || today;
   var to = endDate || today;
@@ -385,7 +570,7 @@ function buildReportData(sheets, period, startDate, endDate) {
 
   var sales = readObjects(sheets.dailySales).filter(function (s) {
     if (String(s['Transaction Status'] || 'COMPLETED') !== 'COMPLETED') return false;
-    var d = normalizeDateKey(s['Date']);
+    var d = normalizeDateKey(s['Business Date'] || s['Date']);
     return d >= from && d <= to;
   });
 
@@ -400,7 +585,7 @@ function buildReportData(sheets, period, startDate, endDate) {
   sales.forEach(function (s) {
     var inv = String(s['Invoice ID']);
     invoiceSet[inv] = true;
-    var d = normalizeDateKey(s['Date']);
+    var d = normalizeDateKey(s['Business Date'] || s['Date']);
     var c = String(s['Cashier Name'] || 'Unknown');
     var gt = Number(s['Grand Total'] || 0);
     var disc = Number(s['Discount'] || 0);
@@ -479,8 +664,28 @@ function doGet(e) {
     if (action === 'health') {
       return jsonOutput({
         success: true,
+        version: 2,
+        timezone: TIMEZONE,
         spreadsheet: sheets.ss.getName(),
-        sheets: [SHEET_DAILY_SALES, SHEET_SALES_ITEMS, SHEET_PAYMENTS, SHEET_DAILY_REPORTS, SHEET_MONTHLY_REPORTS]
+        sheets: [
+          SHEET_DAILY_SALES,
+          SHEET_SALES_ITEMS,
+          SHEET_PAYMENTS,
+          SHEET_DAILY_REPORTS,
+          SHEET_MONTHLY_REPORTS,
+          SHEET_SEQUENCE,
+          SHEET_AUDIT_LOG
+        ]
+      });
+    }
+
+    if (action === 'billSequence') {
+      var seq = ensureSequenceForToday(sheets, false);
+      var auditRows = readObjects(sheets.auditLog).reverse().slice(0, 10);
+      return jsonOutput({
+        success: true,
+        sequence: formatSequenceResponse(seq),
+        recent_audit: auditRows
       });
     }
 
@@ -489,6 +694,7 @@ function doGet(e) {
       var todayReport = buildReportData(sheets, 'daily', today, today);
       var weekReport = buildReportData(sheets, 'weekly', null, null);
       var recentSales = buildSalesWithDetails(sheets, null).slice(0, 10);
+      var seqInfo = formatSequenceResponse(ensureSequenceForToday(sheets, false));
       return jsonOutput({
         success: true,
         today: today,
@@ -500,6 +706,7 @@ function doGet(e) {
           upi_collection: todayReport.summary.upi_sales,
           today_items_sold: todayReport.summary.total_items_sold
         },
+        bill_sequence: seqInfo,
         weekly_chart: weekReport.daily_breakdown,
         top_products: todayReport.by_product.slice(0, 8),
         recent_sales: recentSales
@@ -514,15 +721,16 @@ function doGet(e) {
       var endDate = params.end_date || '';
 
       var rows = buildSalesWithDetails(sheets, function (s) {
-        var d = normalizeDateKey(s['Date']);
+        var d = normalizeDateKey(s['Business Date'] || s['Date']);
         if (startDate && d < startDate) return false;
         if (endDate && d > endDate) return false;
         if (paymentMethod && String(s['Payment Method']).toUpperCase() !== paymentMethod) return false;
         if (cashierFilter && String(s['Cashier Name'] || '').toLowerCase() !== cashierFilter) return false;
         if (search) {
           var inv = String(s['Invoice ID'] || '').toLowerCase();
+          var ser = String(s['Bill Serial Number'] || '').toLowerCase();
           var cn = String(s['Cashier Name'] || '').toLowerCase();
-          if (inv.indexOf(search) === -1 && cn.indexOf(search) === -1) return false;
+          if (inv.indexOf(search) === -1 && ser.indexOf(search) === -1 && cn.indexOf(search) === -1) return false;
         }
         return true;
       });
@@ -560,41 +768,93 @@ function doPost(e) {
       return jsonOutput({ success: false, message: 'Unauthorized request.' });
     }
 
+    var sheets = ensureAllSheets();
+
     if (body.action === 'rebuildReports') {
-      var sObj = ensureAllSheets();
-      rebuildReports(sObj);
+      rebuildReports(sheets);
       return jsonOutput({ success: true, message: 'Reports rebuilt.' });
     }
 
+    // Safe Manual Bill Serial Number Reset (Admin only — enforced in backend proxy too)
+    if (body.action === 'resetBillSequence') {
+      var adminIdentity = String(body.admin_identity || 'Admin');
+      var reason = String(body.reason || 'Manual reset requested from Admin Dashboard');
+      var seq = ensureSequenceForToday(sheets, true);
+      if (seq.bills_today > 0) {
+        appendAuditLog(
+          sheets,
+          'RESET_BLOCKED',
+          seq.last_serial_number,
+          seq.last_serial_number,
+          adminIdentity,
+          'Blocked: ' + seq.bills_today + ' bill(s) already issued on ' + seq.business_date
+        );
+        return jsonOutput({
+          success: false,
+          code: 'BILLS_EXIST_TODAY',
+          message: 'Cannot safely reset bill number to 0001 because ' + seq.bills_today + ' bill(s) already exist for today (' + seq.business_date + '). Resetting would create duplicate bill numbers. Numbering automatically restarts at 0001 tomorrow (Asia/Kolkata).',
+          sequence: formatSequenceResponse(seq)
+        });
+      }
+
+      var prev = seq.last_serial_number;
+      var stamp = getDateTimeIST();
+      sheets.sequence.getRange(2, 1, 1, 4).setValues([[seq.business_date, 0, stamp, adminIdentity]]);
+      appendAuditLog(sheets, 'MANUAL_RESET', prev, 0, adminIdentity, reason);
+
+      var refreshed = ensureSequenceForToday(sheets, false);
+      return jsonOutput({
+        success: true,
+        message: 'Bill serial counter reset. Next bill for ' + seq.business_date + ' will be 0001.',
+        sequence: formatSequenceResponse(refreshed)
+      });
+    }
+
+    // Create Sale with Atomic Daily Serial Allocation (Asia/Kolkata)
     var sale = body.sale;
     var items = body.items;
     var payments = body.payments;
 
-    if (!sale || !sale.invoice_id || !Array.isArray(items) || items.length === 0 || !Array.isArray(payments) || payments.length === 0) {
+    if (!sale || !Array.isArray(items) || items.length === 0 || !Array.isArray(payments) || payments.length === 0) {
       return jsonOutput({ success: false, message: 'Invalid sale payload.' });
     }
 
-    var invoiceId = String(sale.invoice_id).trim().toUpperCase();
-    var sheets = ensureAllSheets();
+    var idempotencyKey = String(sale.idempotency_key || sale.invoice_id || '').trim();
+    if (!idempotencyKey) {
+      return jsonOutput({ success: false, message: 'An idempotency_key is required to prevent duplicate bills.' });
+    }
 
-    // Duplicate invoice protection
-    var existingSales = readObjects(sheets.dailySales);
-    for (var i = 0; i < existingSales.length; i++) {
-      if (String(existingSales[i]['Invoice ID']).trim().toUpperCase() === invoiceId) {
-        var existingInv = getInvoiceById(sheets, invoiceId);
+    // 1. Check idempotency key FIRST (retries reuse the EXACT same bill number & invoice ID!)
+    var existingByKey = findInvoiceByIdempotencyKey(sheets, idempotencyKey);
+    if (existingByKey) {
+      return jsonOutput({
+        success: true,
+        duplicate: true,
+        message: 'Transaction already recorded. Returning original invoice.',
+        invoice: existingByKey
+      });
+    }
+
+    // Also guard legacy direct invoice_id duplicates if supplied
+    if (sale.invoice_id) {
+      var existingById = getInvoiceById(sheets, sale.invoice_id);
+      if (existingById) {
         return jsonOutput({
           success: true,
           duplicate: true,
           message: 'Invoice already exists in Google Sheets.',
-          invoice: existingInv
+          invoice: existingById
         });
       }
     }
 
-    // Recompute totals server-side inside Apps Script as defense in depth
+    // 2. Recompute totals server-side inside Apps Script
     var computedSubtotal = 0;
     var totalItemsCount = 0;
     var validatedItems = [];
+    var todayIST = getTodayIST();
+    var timeIST = getTime12hIST();
+
     for (var j = 0; j < items.length; j++) {
       var it = items[j];
       var qty = Number(it.quantity);
@@ -606,17 +866,15 @@ function doPost(e) {
       }
       computedSubtotal = round2(computedSubtotal + lineTotal);
       totalItemsCount += 1;
-      validatedItems.push([
-        invoiceId,
-        sale.date || getTodayIST(),
-        safeCell(it.product_id || ''),
-        safeCell(it.product_name || ''),
-        safeCell(it.barcode || ''),
-        billingQty,
-        safeCell(it.unit || 'piece'),
-        round2(unitPrice),
-        lineTotal
-      ]);
+      validatedItems.push({
+        product_id: safeCell(it.product_id || ''),
+        product_name: safeCell(it.product_name || ''),
+        barcode: safeCell(it.barcode || ''),
+        quantity: billingQty,
+        unit: safeCell(it.unit || 'piece'),
+        unit_price: round2(unitPrice),
+        item_total: lineTotal
+      });
     }
 
     var discount = round2(Number(sale.discount || 0));
@@ -637,32 +895,40 @@ function doPost(e) {
       }
       if (method === 'CASH') cashTotal = round2(cashTotal + amt);
       if (method === 'UPI') upiTotal = round2(upiTotal + amt);
-      validatedPayments.push([
-        invoiceId,
-        method,
-        amt,
-        safeCell(pay.payment_reference || ''),
-        sale.date || getTodayIST()
-      ]);
+      validatedPayments.push({
+        method: method,
+        amount: amt,
+        ref: safeCell(pay.payment_reference || '')
+      });
     }
 
-    // Net cash collected (subtract change returned)
     var totalTendered = round2(cashTotal + upiTotal);
     if (totalTendered + 0.01 < computedGrandTotal) {
       return jsonOutput({ success: false, message: 'Payment total is less than grand total.' });
     }
     var change = round2(Math.max(0, totalTendered - computedGrandTotal));
     var netCash = round2(Math.max(0, cashTotal - change));
-
     var finalMethod = netCash > 0 && upiTotal > 0 ? 'SPLIT' : upiTotal > 0 ? 'UPI' : 'CASH';
-    var dateStr = sale.date || getTodayIST();
-    var timeStr = sale.time || Utilities.formatDate(new Date(), 'Asia/Kolkata', 'HH:mm');
 
-    // Append to Sheet 1: Daily Sales
+    // 3. Allocate unique sequential daily bill number under Script Lock
+    var seqNow = ensureSequenceForToday(sheets, true);
+    var nextSerial = seqNow.last_serial_number + 1;
+    var paddedSerial = padSerial(nextSerial);
+    var dateCompact = todayIST.replace(/-/g, '');
+    var invoiceId = 'RR-' + dateCompact + '-' + paddedSerial;
+
+    // Extra collision guard against manual edits in Daily Sales
+    while (getInvoiceById(sheets, invoiceId)) {
+      nextSerial += 1;
+      paddedSerial = padSerial(nextSerial);
+      invoiceId = 'RR-' + dateCompact + '-' + paddedSerial;
+    }
+
+    // 4. Write Sheet 1: Daily Sales (columns A:O)
     sheets.dailySales.appendRow([
       invoiceId,
-      dateStr,
-      timeStr,
+      todayIST,
+      timeIST,
       safeCell(sale.cashier_name || ''),
       computedSubtotal,
       discount,
@@ -671,30 +937,44 @@ function doPost(e) {
       netCash,
       upiTotal,
       totalItemsCount,
-      'COMPLETED'
+      'COMPLETED',
+      paddedSerial,
+      todayIST,
+      safeCell(idempotencyKey)
     ]);
 
-    // Append to Sheet 2: Sales Items
+    // 5. Write Sheet 2: Sales Items
     if (validatedItems.length > 0) {
+      var itemRows = validatedItems.map(function (it) {
+        return [invoiceId, todayIST, it.product_id, it.product_name, it.barcode, it.quantity, it.unit, it.unit_price, it.item_total];
+      });
       sheets.salesItems
-        .getRange(sheets.salesItems.getLastRow() + 1, 1, validatedItems.length, HEADERS_SALES_ITEMS.length)
-        .setValues(validatedItems);
+        .getRange(sheets.salesItems.getLastRow() + 1, 1, itemRows.length, HEADERS_SALES_ITEMS.length)
+        .setValues(itemRows);
     }
 
-    // Append to Sheet 3: Payments
+    // 6. Write Sheet 3: Payments
     if (validatedPayments.length > 0) {
+      var payRows = validatedPayments.map(function (pr) {
+        return [invoiceId, pr.method, pr.amount, pr.ref, todayIST];
+      });
       sheets.payments
-        .getRange(sheets.payments.getLastRow() + 1, 1, validatedPayments.length, HEADERS_PAYMENTS.length)
-        .setValues(validatedPayments);
+        .getRange(sheets.payments.getLastRow() + 1, 1, payRows.length, HEADERS_PAYMENTS.length)
+        .setValues(payRows);
     }
 
-    // Rebuild Sheet 4 (Daily Reports) & Sheet 5 (Monthly Reports) from live sheet rows
+    // 7. Commit updated sequence counter
+    sheets.sequence.getRange(2, 1, 1, 4).setValues([
+      [todayIST, nextSerial, seqNow.last_reset_date || '', seqNow.last_reset_by || 'SYSTEM']
+    ]);
+
+    // 8. Rebuild Sheet 4 (Daily Reports) & Sheet 5 (Monthly Reports)
     rebuildReports(sheets);
 
     return jsonOutput({
       success: true,
       duplicate: false,
-      message: 'Sale saved to Google Sheets.',
+      message: 'Sale saved with Bill No ' + paddedSerial + '.',
       invoice: getInvoiceById(sheets, invoiceId)
     });
   } catch (err) {
