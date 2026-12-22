@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#15803d"/>
+  <rect x="34" y="34" width="444" height="444" rx="74" fill="none" stroke="#4ade80" stroke-width="14"/>
+  <text x="256" y="268" font-family="Arial, sans-serif" font-size="188" font-weight="800" fill="#ffffff" text-anchor="middle">RR</text>
+  <text x="256" y="368" font-family="Arial, sans-serif" font-size="48" font-weight="700" fill="#dcfce7" text-anchor="middle" letter-spacing="4">MALIGAI POS</text>
+</svg>

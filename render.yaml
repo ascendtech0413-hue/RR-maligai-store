@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: rr-maligai-store-proxy
+    runtime: node
+    region: singapore
+    plan: free
+    rootDir: backend
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: CORS_ORIGIN
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: GOOGLE_APPS_SCRIPT_WEB_APP_URL
+        sync: false
+      - key: GOOGLE_APPS_SCRIPT_SECRET
+        sync: false
+      - key: MAX_CASHIER_DISCOUNT_PERCENT
+        value: "10"
+      - key: ALLOW_NEGATIVE_STOCK
+        value: "false"
