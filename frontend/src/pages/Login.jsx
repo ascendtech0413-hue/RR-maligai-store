@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
+import { usePwa } from '../components/PwaManager.jsx';
 
 export default function Login() {
   const { login, sessionNotice, isSupabaseConfigured } = useAuth();
+  const pwa = usePwa();
   const navigate = useNavigate();
 
   const [email, setEmail] = useState('');
@@ -64,6 +66,18 @@ export default function Login() {
             <i className="bi bi-exclamation-circle-fill me-1" />
             {error}
           </div>
+        )}
+
+        {pwa && !pwa.isStandalone && (pwa.canInstallNative || pwa.isIOS || pwa.isAndroid) && (
+          <button
+            type="button"
+            className="btn btn-outline-success w-100 fw-bold rounded-3 mb-3 d-flex align-items-center justify-content-center gap-2"
+            style={{ minHeight: 46 }}
+            onClick={() => pwa.triggerInstall()}
+          >
+            <i className="bi bi-download fs-5" />
+            <span>Install Now — Add App to Home Screen</span>
+          </button>
         )}
 
         <form onSubmit={handleSubmit} noValidate>

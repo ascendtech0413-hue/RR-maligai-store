@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { useRegisterSW } from 'virtual:pwa-register/react';
 
-const DISMISS_KEY = 'rr_pwa_install_dismissed_v1';
+const DISMISS_KEY = 'rr_pwa_install_dismissed_v2';
 const PwaContext = createContext(null);
 
 function detectEnvironment() {
@@ -110,7 +110,7 @@ export function PwaProvider({ children }) {
   }, [deferredPrompt, env.isIOS, dismissInstallBanner]);
 
   const canOfferInstall = !env.isStandalone && (Boolean(deferredPrompt) || env.isIOS || env.isAndroid);
-  const showBanner = !dismissed && !env.isStandalone && (Boolean(deferredPrompt) || env.isSafari);
+  const showBanner = !dismissed && !env.isStandalone && (Boolean(deferredPrompt) || env.isIOS || env.isAndroid);
 
   return (
     <PwaContext.Provider
@@ -174,31 +174,35 @@ export function PwaProvider({ children }) {
         </div>
       )}
 
-      {/* Non-blocking Dismissible Install Banner */}
+      {/* Non-blocking Dismissible Install Now Banner */}
       {showBanner && (
         <div
           className="position-fixed start-50 translate-middle-x px-3"
           style={{ bottom: 'calc(78px + env(safe-area-inset-bottom))', zIndex: 1040, width: 'min(96vw, 460px)' }}
         >
-          <div className="bg-white border border-success-subtle rounded-4 shadow p-3 d-flex align-items-center justify-content-between gap-2">
+          <div className="bg-white border-2 border border-success rounded-4 shadow-lg p-3 d-flex align-items-center justify-content-between gap-2">
             <div className="d-flex align-items-center gap-2 min-w-0">
               <span className="rr-brand-mark flex-shrink-0">RR</span>
               <div className="small min-w-0">
-                <div className="fw-bold text-dark">Install RR Maligai App</div>
+                <div className="fw-bold text-dark">RR Maligai Store App</div>
                 <div className="text-muted text-truncate">
                   {deferredPrompt
-                    ? 'Fast full-screen POS on your home screen.'
-                    : 'Tap Share → Add to Home Screen.'}
+                    ? 'Install directly to your Home Screen.'
+                    : env.isIOS
+                      ? 'Add to iPhone Home Screen in 3 taps.'
+                      : 'Install for fast full-screen billing.'}
                 </div>
               </div>
             </div>
             <div className="d-flex align-items-center gap-1 flex-shrink-0">
               <button
                 type="button"
-                className="btn btn-sm btn-success fw-bold rounded-3 px-3"
+                className="btn btn-sm btn-success fw-bold rounded-3 px-3 d-flex align-items-center gap-1"
+                style={{ minHeight: 38 }}
                 onClick={triggerInstall}
               >
-                {deferredPrompt ? 'Install' : 'How?'}
+                <i className="bi bi-download" />
+                <span>Install Now</span>
               </button>
               <button
                 type="button"
