@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { isSupabaseConfigured, supabase } from '../services/supabaseClient';
-import { refreshOfflineCatalog } from '../services/offlineSync';
+import { clearCachedCatalogOnLogout, refreshOfflineCatalog } from '../services/offlineSync';
 
 const AuthContext = createContext(null);
 
@@ -59,6 +59,7 @@ export function AuthProvider({ children }) {
     if (supabase) {
       await supabase.auth.signOut().catch(() => {});
     }
+    await clearCachedCatalogOnLogout();
     setUser(null);
     if (notice) setSessionNotice(notice);
   }, []);

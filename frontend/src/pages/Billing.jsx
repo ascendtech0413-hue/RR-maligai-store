@@ -258,7 +258,7 @@ export default function Billing() {
       const msg = getApiErrorMessage(err, 'Failed to save bill to Google Sheets. Cart NOT cleared.');
       // Preserve exact idempotency key so retrying NEVER creates a duplicate bill number!
       setFailedRetryKey(idempotencyKeyRef.current);
-      await saveFailedSubmission({ ...payload, invoice_id: idempotencyKeyRef.current }, msg).catch(() => {});
+      await saveFailedSubmission({ ...payload, invoice_id: idempotencyKeyRef.current }, msg, user?.id).catch(() => {});
       setFeedback({
         type: 'error',
         sticky: true,

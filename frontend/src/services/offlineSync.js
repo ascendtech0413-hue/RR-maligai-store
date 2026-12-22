@@ -2,7 +2,8 @@ import { openDB } from 'idb';
 import { listProducts } from './productService';
 
 const DB_NAME = 'rr_maligai_cache_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
+const STALE_THRESHOLD_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 let dbPromise = null;
 
@@ -14,8 +15,8 @@ function getDb() {
           db.createObjectStore('products', { keyPath: 'id' });
         }
         if (!db.objectStoreNames.contains('failed_submissions')) {
-          // Temporary retry queue ONLY for failed network submissions to Google Apps Script
-          // NOT permanent sales storage! Cleared immediately once Google Sheets confirms.
+          // Temporary retry queue ONLY — never permanent sales storage!
+          // Scoped by user_id for multi-cashier device safety.
           db.createObjectStore('failed_submissions', { keyPath: 'invoice_id' });
         }
         if (!db.objectStoreNames.contains('meta')) {
@@ -46,6 +47,15 @@ export async function refreshOfflineCatalog() {
   const products = await listProducts({ includeInactive: false });
   await cacheProductsCatalog(products);
   return new Date().toISOString();
+}
+
+export async function getCatalogSyncInfo() {
+  const db = await getDb();
+  const rec = await db.get('meta', 'catalog_synced_at');
+  const syncedAt = rec?.value || null;
+  const count = await db.count('products');
+  const isStale = !syncedAt || Date.now() - new Date(syncedAt).getTime() > STALE_THRESHOLD_MS;
+  return { syncedAt, count, isStale };
 }
 
 export async function findCachedProductByBarcode(barcode) {
@@ -79,22 +89,38 @@ export async function searchCachedProducts(query) {
     .slice(0, 30);
 }
 
-export async function saveFailedSubmission(payload, errorMessage) {
+export async function saveFailedSubmission(payload, errorMessage, userId = null) {
   const db = await getDb();
+  const key = payload.idempotency_key || payload.invoice_id;
   await db.put('failed_submissions', {
-    invoice_id: payload.invoice_id,
+    invoice_id: key,
+    user_id: userId,
     payload,
     last_error: errorMessage,
     saved_at: new Date().toISOString()
   });
 }
 
-export async function getFailedSubmissions() {
+export async function getFailedSubmissions(userId = null) {
   const db = await getDb();
-  return db.getAll('failed_submissions');
+  const all = await db.getAll('failed_submissions');
+  if (!userId) return all;
+  return all.filter((rec) => !rec.user_id || rec.user_id === userId);
 }
 
-export async function removeFailedSubmission(invoiceId) {
+export async function removeFailedSubmission(idempotencyKey) {
   const db = await getDb();
-  await db.delete('failed_submissions', invoiceId);
+  await db.delete('failed_submissions', idempotencyKey);
+}
+
+export async function clearCachedCatalogOnLogout() {
+  try {
+    const db = await getDb();
+    const tx = db.transaction(['products', 'meta'], 'readwrite');
+    await tx.objectStore('products').clear();
+    await tx.objectStore('meta').delete('catalog_synced_at');
+    await tx.done;
+  } catch {
+    // Ignore IndexedDB errors during logout cleanup
+  }
 }

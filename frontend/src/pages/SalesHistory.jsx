@@ -25,7 +25,7 @@ export default function SalesHistory() {
     setLoading(true);
     setError('');
     try {
-      const failed = await getFailedSubmissions().catch(() => []);
+      const failed = await getFailedSubmissions(user?.id).catch(() => []);
       setFailedQueue(failed);
 
       if (navigator.onLine) {
@@ -39,7 +39,7 @@ export default function SalesHistory() {
     } finally {
       setLoading(false);
     }
-  }, [search, paymentFilter]);
+  }, [search, paymentFilter, user?.id]);
 
   useEffect(() => {
     loadSales();

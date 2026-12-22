@@ -3,12 +3,16 @@ import AppLayout from '../components/AppLayout.jsx';
 import PrintReceipt from '../components/PrintReceipt.jsx';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext.jsx';
+import { usePwa } from '../components/PwaManager.jsx';
+import { getCatalogSyncInfo } from '../services/offlineSync';
 import { detectPrinterEnvironment, testWebBluetoothAvailability } from '../services/printService';
 
 export default function Settings() {
   const { settings, saveSettings } = useAuth();
+  const pwa = usePwa();
   const [form, setForm] = useState(settings);
   const [health, setHealth] = useState(null);
+  const [cacheInfo, setCacheInfo] = useState(null);
   const [msg, setMsg] = useState('');
   const [btResult, setBtResult] = useState(null);
   const [showSampleReceipt, setShowSampleReceipt] = useState(false);
@@ -16,6 +20,7 @@ export default function Settings() {
 
   useEffect(() => {
     api.get('/health').then(({ data }) => setHealth(data)).catch(() => setHealth({ offline: true }));
+    getCatalogSyncInfo().then(setCacheInfo).catch(() => {});
   }, []);
 
   const handleSave = (e) => {
@@ -53,6 +58,43 @@ export default function Settings() {
   return (
     <AppLayout title="Settings & Diagnostics">
       {msg && <div className="alert alert-success small py-2 mb-3">{msg}</div>}
+
+      {/* PWA Installation & App Info */}
+      <div className="rr-card p-3 mb-3 border-success-subtle">
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+          <div>
+            <h2 className="h6 fw-bold mb-0">
+              <i className="bi bi-phone text-success me-1" />
+              App Installation (PWA)
+            </h2>
+            <div className="small text-muted">Version v{pwa?.appVersion || '2.1.0'}</div>
+          </div>
+          {pwa?.isStandalone ? (
+            <span className="rr-pill-badge bg-success-subtle text-success">
+              <i className="bi bi-check-circle-fill" /> Installed (Standalone)
+            </span>
+          ) : pwa?.canOfferInstall ? (
+            <button
+              type="button"
+              className="btn btn-sm rr-btn-primary px-3"
+              style={{ minHeight: 38 }}
+              onClick={() => pwa.triggerInstall()}
+            >
+              <i className="bi bi-download me-1" />
+              {pwa.canInstallNative ? 'Install App' : 'How to Install'}
+            </button>
+          ) : null}
+        </div>
+        {cacheInfo && (
+          <div className="small text-muted">
+            Offline product cache: <strong>{cacheInfo.count}</strong> item{cacheInfo.count === 1 ? '' : 's'}
+            {cacheInfo.syncedAt
+              ? ` · Last synced ${new Date(cacheInfo.syncedAt).toLocaleString('en-IN')}`
+              : ' · Not synced yet'}
+            {cacheInfo.isStale && <span className="badge bg-warning-subtle text-warning-emphasis ms-2">Stale</span>}
+          </div>
+        )}
+      </div>
 
       {/* Integration Health */}
       <div className="rr-card p-3 mb-3">
