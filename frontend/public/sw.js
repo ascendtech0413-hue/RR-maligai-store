@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rr-maligai-pos-v1';
+const CACHE_NAME = 'rr-maligai-pos-v2';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -29,38 +29,60 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
-  // Never cache API calls or non-GET requests (data integrity + live auth)
-  if (request.method !== 'GET' || url.pathname.startsWith('/api')) {
+  // Never intercept non-GET, cross-origin (Supabase / Render API), or /api calls
+  if (
+    request.method !== 'GET' ||
+    url.origin !== self.location.origin ||
+    url.pathname.startsWith('/api')
+  ) {
     return;
   }
 
-  // Navigation requests: network-first, fallback to cached app shell
+  // Navigation requests: network-first, fallback to cached app shell (always returns a Response)
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', clone));
+          if (response && response.ok) {
+            const clone = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', clone)).catch(() => {});
+          }
           return response;
         })
-        .catch(() => caches.match('/index.html'))
+        .catch(async () => {
+          const fallback = await caches.match('/index.html');
+          return fallback || new Response('Offline — please reconnect and reload.', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+          });
+        })
     );
     return;
   }
 
-  // Static assets: cache-first with background refresh
+  // Same-origin static assets: cache-first with safe fallback
   event.respondWith(
     caches.match(request).then((cached) => {
-      const fetchPromise = fetch(request)
+      if (cached) {
+        fetch(request)
+          .then((response) => {
+            if (response && response.status === 200 && response.type === 'basic') {
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, response)).catch(() => {});
+            }
+          })
+          .catch(() => {});
+        return cached;
+      }
+
+      return fetch(request)
         .then((response) => {
           if (response && response.status === 200 && response.type === 'basic') {
             const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, clone)).catch(() => {});
           }
           return response;
         })
-        .catch(() => cached);
-      return cached || fetchPromise;
+        .catch(() => new Response('', { status: 504, statusText: 'Offline' }));
     })
   );
 });
