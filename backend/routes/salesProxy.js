@@ -482,4 +482,107 @@ router.put('/admin/users/:id/role', requireSupabaseAuth, requireRole('admin'), a
   }
 });
 
+// Public barcode name lookup cache (speeds up repeated scans of Indian & global grocery items)
+const barcodeNameCache = new Map();
+
+function inferUnitType(qtyText = '', nameText = '') {
+  const combined = `${qtyText} ${nameText}`.toLowerCase();
+  if (/\b\d+(\.\d+)?\s*(ml|l|ltr|litre|liter)\b/.test(combined)) return 'litre';
+  if (/\b\d+(\.\d+)?\s*(kg|kilo)\b/.test(combined)) return 'packet';
+  if (/\b\d+(\.\d+)?\s*(g|gm|gram|grams)\b/.test(combined)) return 'packet';
+  return 'piece';
+}
+
+async function fetchJsonWithTimeout(url, timeoutMs = 3500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'RRMaligaiStorePOS/2.0 (supermarket billing lookup)' }
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * GET /api/barcode-lookup/:barcode
+ * Looks up product name automatically from Open Food Facts (v2) with UPCitemdb fallback.
+ * Authenticated admin/cashier only. Never blocks product creation if offline/unknown.
+ */
+router.get('/barcode-lookup/:barcode', requireSupabaseAuth, requireRole('admin', 'cashier'), async (req, res) => {
+  const barcode = String(req.params.barcode || '').trim().replace(/[^a-zA-Z0-9-]/g, '');
+  if (!barcode || barcode.length < 4) {
+    return res.status(400).json({ success: false, found: false, message: 'Invalid barcode.' });
+  }
+
+  if (barcodeNameCache.has(barcode)) {
+    return res.json({ success: true, cached: true, ...barcodeNameCache.get(barcode) });
+  }
+
+  let result = { found: false, barcode, product_name: '', brand: '', quantity: '', suggested_unit: 'packet', source: null };
+
+  // 1. Open Food Facts (strong coverage for Indian & global packaged groceries)
+  const offData = await fetchJsonWithTimeout(
+    `https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(barcode)}.json?fields=product_name,product_name_en,brands,quantity`
+  );
+  if (offData && offData.status === 1 && offData.product) {
+    const p = offData.product;
+    const rawName = (p.product_name_en || p.product_name || '').trim();
+    const brand = (p.brands || '').split(',')[0].trim();
+    const qty = (p.quantity || '').trim();
+    if (rawName) {
+      const parts = [];
+      if (brand && !rawName.toLowerCase().includes(brand.toLowerCase())) parts.push(brand);
+      parts.push(rawName);
+      if (qty && !rawName.toLowerCase().includes(qty.toLowerCase())) parts.push(qty);
+      result = {
+        found: true,
+        barcode,
+        product_name: parts.join(' ').trim(),
+        brand,
+        quantity: qty,
+        suggested_unit: inferUnitType(qty, rawName),
+        source: 'OpenFoodFacts'
+      };
+    }
+  }
+
+  // 2. Fallback: UPCitemdb public trial endpoint
+  if (!result.found) {
+    const upcData = await fetchJsonWithTimeout(
+      `https://api.upcitemdb.com/prod/trial/lookup?upc=${encodeURIComponent(barcode)}`
+    );
+    const item = upcData?.items?.[0];
+    if (item && item.title) {
+      const qty = (item.size || item.weight || '').trim();
+      result = {
+        found: true,
+        barcode,
+        product_name: String(item.title).trim(),
+        brand: String(item.brand || '').trim(),
+        quantity: qty,
+        suggested_unit: inferUnitType(qty, item.title),
+        source: 'UPCitemdb'
+      };
+    }
+  }
+
+  // Cache positive hits longer; avoid blowing memory
+  if (barcodeNameCache.size > 500) {
+    const firstKey = barcodeNameCache.keys().next().value;
+    barcodeNameCache.delete(firstKey);
+  }
+  if (result.found) {
+    barcodeNameCache.set(barcode, result);
+  }
+
+  return res.json({ success: true, ...result });
+});
+
 module.exports = router;

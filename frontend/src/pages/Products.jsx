@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import AppLayout from '../components/AppLayout.jsx';
 import BarcodeScanner from '../components/BarcodeScanner.jsx';
+import api from '../services/api';
 import {
   addExtraBarcode,
   createProduct,
@@ -24,8 +25,8 @@ const EMPTY_FORM = {
   category_id: '',
   selling_price: '',
   purchase_price: '',
-  stock_quantity: '0',
-  unit_type: 'piece',
+  stock_quantity: '1',
+  unit_type: 'packet',
   low_stock_limit: '5',
   is_active: true
 };
@@ -48,10 +49,15 @@ export default function Products() {
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
+  const [lookingUpName, setLookingUpName] = useState(false);
+  const [lookupBadge, setLookupBadge] = useState(null);
 
   // Camera scan mode: { type: 'create' | 'primary' | 'alternate' | 'extra', productId?: string }
   const [scanTarget, setScanTarget] = useState(null);
   const [scanFeedback, setScanFeedback] = useState(null);
+
+  const priceInputRef = useRef(null);
+  const nameInputRef = useRef(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -74,16 +80,56 @@ export default function Products() {
     loadData();
   }, [loadData]);
 
+  // Automatic barcode -> product name lookup via backend proxy (Open Food Facts + UPCitemdb)
+  const startNewProductFromBarcode = useCallback(async (code) => {
+    setEditing(null);
+    setError('');
+    setLookupBadge(null);
+    setForm({ ...EMPTY_FORM, barcode: code });
+    setShowModal(true);
+    setLookingUpName(true);
+
+    try {
+      const { data } = await api.get(`/barcode-lookup/${encodeURIComponent(code)}`);
+      if (data?.found && data.product_name) {
+        setForm((prev) => ({
+          ...prev,
+          product_name: prev.product_name || data.product_name,
+          unit_type: data.suggested_unit || prev.unit_type
+        }));
+        setLookupBadge({
+          type: 'success',
+          text: `Found automatically (${data.source})`
+        });
+        // Auto-focus price so the admin just enters the price and hits Save!
+        requestAnimationFrame(() => priceInputRef.current?.focus());
+      } else {
+        setLookupBadge({
+          type: 'info',
+          text: 'Name not in online database — type product name & price once.'
+        });
+        requestAnimationFrame(() => nameInputRef.current?.focus());
+      }
+    } catch {
+      setLookupBadge({
+        type: 'info',
+        text: 'Auto-name lookup unavailable — enter product name & price.'
+      });
+      requestAnimationFrame(() => nameInputRef.current?.focus());
+    } finally {
+      setLookingUpName(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (prefillBarcode) {
-      setEditing(null);
-      setForm({ ...EMPTY_FORM, barcode: prefillBarcode });
-      setShowModal(true);
+      startNewProductFromBarcode(prefillBarcode);
     }
-  }, [prefillBarcode]);
+  }, [prefillBarcode, startNewProductFromBarcode]);
 
   const openEdit = (product) => {
     setEditing(product);
+    setLookupBadge(null);
     setForm({
       product_name: product.product_name,
       barcode: product.barcode || '',
@@ -98,6 +144,7 @@ export default function Products() {
     });
     setError('');
     setShowModal(true);
+    requestAnimationFrame(() => priceInputRef.current?.focus());
   };
 
   const openScanner = (target) => {
@@ -110,25 +157,28 @@ export default function Products() {
       if (!scanTarget || !code) return;
 
       if (scanTarget.type === 'create') {
-        const existing = await findProductByBarcode(code).catch(() => null);
-        if (existing) {
-          playErrorTone();
-          setScanFeedback({
-            type: 'error',
-            message: `Barcode ${code} already belongs to "${existing.product_name}". Opening editor.`
-          });
-          setTimeout(() => {
-            setScanTarget(null);
-            openEdit(existing);
-          }, 900);
-          return;
+        setScanFeedback({ type: 'success', message: `Checking barcode ${code}…` });
+        try {
+          const existing = await findProductByBarcode(code);
+          if (existing) {
+            playErrorTone();
+            setScanFeedback({
+              type: 'error',
+              message: `Already added: "${existing.product_name}". Opening editor…`
+            });
+            setTimeout(() => {
+              setScanTarget(null);
+              openEdit(existing);
+            }, 600);
+            return;
+          }
+        } catch (err) {
+          setScanFeedback({ type: 'error', message: formatSupabaseError(err, 'Lookup error — opening form.') });
         }
+
         playScanBeep();
         setScanTarget(null);
-        setEditing(null);
-        setForm({ ...EMPTY_FORM, barcode: code });
-        setError('');
-        setShowModal(true);
+        startNewProductFromBarcode(code);
         return;
       }
 
@@ -160,10 +210,10 @@ export default function Products() {
         }
       }
     },
-    [scanTarget, loadData]
+    [scanTarget, loadData, startNewProductFromBarcode]
   );
 
-  // Support HID USB / Bluetooth scanner burst when Add-Product modal is open
+  // Support USB / Bluetooth HID barcode scanners directly on Products page
   useEffect(() => {
     if (showModal || scanTarget) return undefined;
     let buf = '';
@@ -178,21 +228,17 @@ export default function Products() {
         buf = '';
         if (scanned.length >= 3) {
           e.preventDefault();
-          setScanTarget({ type: 'create' });
-          findProductByBarcode(scanned).then((existing) => {
-            if (existing) {
-              playErrorTone();
-              setScanTarget(null);
-              openEdit(existing);
-            } else {
-              playScanBeep();
-              setScanTarget(null);
-              setEditing(null);
-              setForm({ ...EMPTY_FORM, barcode: scanned });
-              setError('');
-              setShowModal(true);
-            }
-          }).catch(() => setScanTarget(null));
+          findProductByBarcode(scanned)
+            .then((existing) => {
+              if (existing) {
+                playErrorTone();
+                openEdit(existing);
+              } else {
+                playScanBeep();
+                startNewProductFromBarcode(scanned);
+              }
+            })
+            .catch(() => startNewProductFromBarcode(scanned));
         }
         return;
       }
@@ -204,27 +250,40 @@ export default function Products() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showModal, scanTarget]);
+  }, [showModal, scanTarget, startNewProductFromBarcode]);
 
-  const handleSave = async (e) => {
-    e.preventDefault();
+  const saveProduct = async (scanNextAfter = false) => {
     if (!editing && !form.barcode) {
       setError('Please scan a product barcode first.');
       return;
     }
+    if (!form.product_name.trim()) {
+      setError('Product name is required.');
+      return;
+    }
+    if (!form.selling_price || Number(form.selling_price) <= 0) {
+      setError('Enter a selling price greater than 0.');
+      priceInputRef.current?.focus();
+      return;
+    }
+
     setSaving(true);
     setError('');
     setSuccess('');
     try {
       if (editing) {
         await updateProduct(editing.id, form);
-        setSuccess(`Updated "${form.product_name}".`);
+        setSuccess(`Updated "${form.product_name}" in Supabase.`);
       } else {
         await createProduct(form);
-        setSuccess(`Created "${form.product_name}".`);
+        setSuccess(`Saved "${form.product_name}" (${currency}${Number(form.selling_price).toFixed(2)}) immediately to Supabase!`);
       }
+      playScanBeep();
       setShowModal(false);
       await loadData();
+      if (scanNextAfter) {
+        openScanner({ type: 'create' });
+      }
     } catch (err) {
       setError(formatSupabaseError(err, 'Could not save product.'));
     } finally {
@@ -233,9 +292,7 @@ export default function Products() {
   };
 
   const handleDelete = async (p) => {
-    if (!window.confirm(`Permanently delete "${p.product_name}" from Supabase? (Tip: Deactivate instead if you just want to hide it.)`)) {
-      return;
-    }
+    if (!window.confirm(`Permanently delete "${p.product_name}" from Supabase?`)) return;
     try {
       await deleteProduct(p.id);
       setSuccess(`Deleted "${p.product_name}".`);
@@ -259,20 +316,20 @@ export default function Products() {
       <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
         <div>
           <h1 className="h5 fw-bold mb-0">Products & Barcodes</h1>
-          <div className="small text-muted">Scan a barcode with camera or USB/Bluetooth scanner to add new products.</div>
+          <div className="small text-muted">Scan barcode → auto-fills product name → enter price → saves instantly.</div>
         </div>
         <button
           type="button"
           className="btn rr-btn-primary px-3 d-flex align-items-center gap-2"
-          style={{ minHeight: 42 }}
+          style={{ minHeight: 46 }}
           onClick={() => openScanner({ type: 'create' })}
         >
-          <i className="bi bi-upc-scan" />
+          <i className="bi bi-upc-scan fs-5" />
           <span>Scan to Add Product</span>
         </button>
       </div>
 
-      {success && <div className="alert alert-success small py-2 mb-2">{success}</div>}
+      {success && <div className="alert alert-success small fw-semibold py-2 mb-2">{success}</div>}
       {error && !showModal && <div className="alert alert-danger small py-2 mb-2">{error}</div>}
 
       <div className="rr-card p-3 mb-3">
@@ -310,7 +367,7 @@ export default function Products() {
           {products.length === 0 ? (
             <div className="col-12">
               <div className="rr-card p-4 text-center text-muted">
-                No products yet. Tap <strong>Scan to Add Product</strong> (or scan with your USB/Bluetooth scanner) to add your first item.
+                No products yet. Tap <strong>Scan to Add Product</strong> (or scan with your USB/Bluetooth scanner) — product name fills automatically!
               </div>
             </div>
           ) : (
@@ -337,7 +394,6 @@ export default function Products() {
 
                   <div className="d-flex justify-content-between small mb-2">
                     <span>Sell: <strong className="text-success">{formatMoney(p.selling_price, currency)}/{p.unit_type}</strong></span>
-                    {p.purchase_price !== '' && <span>Buy: <strong>{formatMoney(p.purchase_price, currency)}</strong></span>}
                     <span className={p.stock_quantity <= p.low_stock_limit ? 'text-danger fw-bold' : ''}>
                       Stock: {p.stock_quantity} {p.unit_type}
                     </span>
@@ -358,7 +414,6 @@ export default function Products() {
                           />
                         </span>
                       ))}
-                      {p.all_barcodes.length === 0 && <span className="small text-muted fst-italic">No barcode</span>}
                     </div>
                     <button
                       type="button"
@@ -379,72 +434,94 @@ export default function Products() {
       {showModal && (
         <div className="modal d-block" style={{ backgroundColor: 'rgba(0,0,0,0.55)', zIndex: 1080 }}>
           <div className="modal-dialog modal-dialog-centered modal-dialog-scrollable">
-            <form className="modal-content rounded-4 border-0 shadow" onSubmit={handleSave}>
-              <div className="modal-header">
-                <h5 className="modal-title fw-bold">{editing ? 'Edit Product' : 'Add Scanned Product'}</h5>
+            <form
+              className="modal-content rounded-4 border-0 shadow"
+              onSubmit={(e) => {
+                e.preventDefault();
+                saveProduct(false);
+              }}
+            >
+              <div className="modal-header pb-2">
+                <div>
+                  <h5 className="modal-title fw-bold mb-0">{editing ? 'Edit Product' : 'Quick Add Scanned Product'}</h5>
+                  <div className="small text-muted">
+                    Barcode: <strong className="text-success">{form.barcode || '—'}</strong>
+                  </div>
+                </div>
                 <button type="button" className="btn-close" onClick={() => setShowModal(false)} />
               </div>
-              <div className="modal-body">
-                {error && <div className="alert alert-danger small py-2">{error}</div>}
+              <div className="modal-body pt-2">
+                {error && <div className="alert alert-danger small py-2 mb-2">{error}</div>}
+
+                {lookingUpName && (
+                  <div className="alert alert-info small py-2 mb-2 d-flex align-items-center gap-2">
+                    <span className="spinner-border spinner-border-sm" />
+                    Detecting product name from barcode automatically…
+                  </div>
+                )}
+                {!lookingUpName && lookupBadge && (
+                  <div className={`alert small py-2 mb-2 ${lookupBadge.type === 'success' ? 'alert-success' : 'alert-secondary'}`}>
+                    <i className={`bi ${lookupBadge.type === 'success' ? 'bi-magic' : 'bi-info-circle'} me-1`} />
+                    {lookupBadge.text}
+                  </div>
+                )}
+
                 <div className="row g-2">
+                  {/* Selling price front & center */}
                   <div className="col-12">
-                    <label className="form-label small fw-semibold mb-1">Primary Barcode (Scan Only) *</label>
-                    <div className="input-group">
-                      <input
-                        type="text"
-                        readOnly
-                        required={!editing}
-                        className="form-control rr-touch-input bg-light fw-bold"
-                        placeholder="Tap Scan →"
-                        value={form.barcode}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-success fw-semibold"
-                        onClick={() => openScanner({ type: 'primary' })}
-                      >
-                        <i className="bi bi-camera-fill me-1" /> Scan
-                      </button>
-                    </div>
+                    <label className="form-label small fw-bold text-success mb-1">
+                      Selling Price ({currency}) *
+                    </label>
+                    <input
+                      ref={priceInputRef}
+                      type="number"
+                      inputMode="decimal"
+                      step="0.01"
+                      min="0.01"
+                      required
+                      placeholder="Enter selling price (e.g. 30)"
+                      className="form-control rr-touch-input fw-bold fs-5 border-success"
+                      value={form.selling_price}
+                      onChange={(e) => setForm({ ...form, selling_price: e.target.value })}
+                    />
                   </div>
-                  <div className="col-12">
-                    <label className="form-label small fw-semibold mb-1">Alternate Barcode (Scan Only, Optional)</label>
-                    <div className="input-group">
-                      <input
-                        type="text"
-                        readOnly
-                        className="form-control rr-touch-input bg-light"
-                        placeholder="Optional — tap Scan →"
-                        value={form.alternate_barcode}
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-outline-success fw-semibold"
-                        onClick={() => openScanner({ type: 'alternate' })}
-                      >
-                        <i className="bi bi-camera me-1" /> Scan
-                      </button>
-                      {form.alternate_barcode && (
-                        <button
-                          type="button"
-                          className="btn btn-outline-secondary"
-                          onClick={() => setForm({ ...form, alternate_barcode: '' })}
-                        >
-                          ×
-                        </button>
-                      )}
-                    </div>
-                  </div>
+
                   <div className="col-12">
                     <label className="form-label small fw-semibold mb-1">Product Name *</label>
                     <input
+                      ref={nameInputRef}
                       type="text"
                       className="form-control rr-touch-input"
+                      placeholder={lookingUpName ? 'Looking up…' : 'Product name'}
                       required
                       value={form.product_name}
                       onChange={(e) => setForm({ ...form, product_name: e.target.value })}
                     />
                   </div>
+
+                  <div className="col-6">
+                    <label className="form-label small fw-semibold mb-1">Unit</label>
+                    <select
+                      className="form-select rr-touch-input"
+                      value={form.unit_type}
+                      onChange={(e) => setForm({ ...form, unit_type: e.target.value })}
+                    >
+                      {UNIT_TYPES.map((u) => <option key={u} value={u}>{u}</option>)}
+                    </select>
+                  </div>
+                  <div className="col-6">
+                    <label className="form-label small fw-semibold mb-1">Opening Stock</label>
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      step="0.001"
+                      min="0"
+                      className="form-control rr-touch-input"
+                      value={form.stock_quantity}
+                      onChange={(e) => setForm({ ...form, stock_quantity: e.target.value })}
+                    />
+                  </div>
+
                   <div className="col-6">
                     <label className="form-label small fw-semibold mb-1">Category</label>
                     <select
@@ -457,53 +534,10 @@ export default function Products() {
                     </select>
                   </div>
                   <div className="col-6">
-                    <label className="form-label small fw-semibold mb-1">Unit Type *</label>
-                    <select
-                      className="form-select rr-touch-input"
-                      value={form.unit_type}
-                      onChange={(e) => setForm({ ...form, unit_type: e.target.value })}
-                    >
-                      {UNIT_TYPES.map((u) => <option key={u} value={u}>{u}</option>)}
-                    </select>
-                  </div>
-                  <div className="col-6">
-                    <label className="form-label small fw-semibold mb-1">Selling Price ({currency}) *</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0.01"
-                      required
-                      className="form-control rr-touch-input"
-                      value={form.selling_price}
-                      onChange={(e) => setForm({ ...form, selling_price: e.target.value })}
-                    />
-                  </div>
-                  <div className="col-6">
-                    <label className="form-label small fw-semibold mb-1">Purchase Price (optional)</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      className="form-control rr-touch-input"
-                      value={form.purchase_price}
-                      onChange={(e) => setForm({ ...form, purchase_price: e.target.value })}
-                    />
-                  </div>
-                  <div className="col-6">
-                    <label className="form-label small fw-semibold mb-1">Stock Quantity</label>
-                    <input
-                      type="number"
-                      step="0.001"
-                      min="0"
-                      className="form-control rr-touch-input"
-                      value={form.stock_quantity}
-                      onChange={(e) => setForm({ ...form, stock_quantity: e.target.value })}
-                    />
-                  </div>
-                  <div className="col-6">
                     <label className="form-label small fw-semibold mb-1">Low Stock Limit</label>
                     <input
                       type="number"
+                      inputMode="decimal"
                       step="0.001"
                       min="0"
                       className="form-control rr-touch-input"
@@ -511,6 +545,26 @@ export default function Products() {
                       onChange={(e) => setForm({ ...form, low_stock_limit: e.target.value })}
                     />
                   </div>
+
+                  <div className="col-6">
+                    <label className="form-label small fw-semibold mb-1">Primary Barcode</label>
+                    <div className="input-group input-group-sm">
+                      <input type="text" readOnly className="form-control bg-light fw-semibold" value={form.barcode} />
+                      <button type="button" className="btn btn-outline-success" onClick={() => openScanner({ type: 'primary' })}>
+                        <i className="bi bi-camera" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="col-6">
+                    <label className="form-label small fw-semibold mb-1">Alt Barcode</label>
+                    <div className="input-group input-group-sm">
+                      <input type="text" readOnly className="form-control bg-light" value={form.alternate_barcode} />
+                      <button type="button" className="btn btn-outline-success" onClick={() => openScanner({ type: 'alternate' })}>
+                        <i className="bi bi-camera" />
+                      </button>
+                    </div>
+                  </div>
+
                   <div className="col-12 mt-2">
                     <div className="form-check">
                       <input
@@ -521,16 +575,26 @@ export default function Products() {
                         onChange={(e) => setForm({ ...form, is_active: e.target.checked })}
                       />
                       <label htmlFor="prod-active" className="form-check-label small fw-semibold">
-                        Active (visible to cashiers when scanned)
+                        Active (ready for billing)
                       </label>
                     </div>
                   </div>
                 </div>
               </div>
-              <div className="modal-footer">
-                <button type="button" className="btn btn-outline-secondary" onClick={() => setShowModal(false)}>Cancel</button>
-                <button type="submit" className="btn rr-btn-primary px-4" disabled={saving}>
-                  {saving ? 'Saving…' : editing ? 'Save Changes' : 'Create Product'}
+              <div className="modal-footer d-flex gap-2">
+                {!editing && (
+                  <button
+                    type="button"
+                    className="btn btn-outline-success flex-fill fw-semibold rounded-3"
+                    disabled={saving}
+                    onClick={() => saveProduct(true)}
+                  >
+                    <i className="bi bi-upc-scan me-1" />
+                    Save & Scan Next
+                  </button>
+                )}
+                <button type="submit" className="btn rr-btn-primary flex-fill" disabled={saving}>
+                  {saving ? 'Saving…' : editing ? 'Save Changes' : 'Save Product'}
                 </button>
               </div>
             </form>
