@@ -80,46 +80,52 @@ export default function Products() {
     loadData();
   }, [loadData]);
 
-  // Automatic barcode -> product name lookup via backend proxy (Open Food Facts + UPCitemdb)
-  const startNewProductFromBarcode = useCallback(async (code) => {
-    setEditing(null);
-    setError('');
-    setLookupBadge(null);
-    setForm({ ...EMPTY_FORM, barcode: code });
-    setShowModal(true);
+  const lookupProductNameAsync = useCallback(async (barcodeStr) => {
     setLookingUpName(true);
-
+    setLookupBadge(null);
     try {
-      const { data } = await api.get(`/barcode-lookup/${encodeURIComponent(code)}`);
+      const { data } = await api.get(`/barcode-lookup/${encodeURIComponent(barcodeStr)}`);
       if (data?.found && data.product_name) {
         setForm((prev) => ({
           ...prev,
           product_name: prev.product_name || data.product_name,
           unit_type: data.suggested_unit || prev.unit_type
         }));
-        setLookupBadge({
-          type: 'success',
-          text: `Found automatically (${data.source})`
-        });
-        // Auto-focus price so the admin just enters the price and hits Save!
+        setLookupBadge({ type: 'success', text: `Name found automatically (${data.source})` });
         requestAnimationFrame(() => priceInputRef.current?.focus());
       } else {
-        setLookupBadge({
-          type: 'info',
-          text: 'Name not in online database — type product name & price once.'
-        });
+        setLookupBadge({ type: 'info', text: 'Name not in online database — enter product name & price.' });
         requestAnimationFrame(() => nameInputRef.current?.focus());
       }
     } catch {
-      setLookupBadge({
-        type: 'info',
-        text: 'Auto-name lookup unavailable — enter product name & price.'
-      });
+      setLookupBadge({ type: 'info', text: 'Auto-name lookup unavailable — enter product name & price.' });
       requestAnimationFrame(() => nameInputRef.current?.focus());
     } finally {
       setLookingUpName(false);
     }
   }, []);
+
+  // Immediately sets scanned barcode string (preserving leading zeros!) & triggers background name lookup
+  const startNewProductFromBarcode = useCallback(
+    (code) => {
+      const barcodeStr = String(code || '').trim();
+      setEditing(null);
+      setError('');
+      setLookupBadge(null);
+      setForm({ ...EMPTY_FORM, barcode: barcodeStr });
+      setShowModal(true);
+      lookupProductNameAsync(barcodeStr);
+    },
+    [lookupProductNameAsync]
+  );
+
+  const openAddModal = () => {
+    setEditing(null);
+    setError('');
+    setLookupBadge(null);
+    setForm(EMPTY_FORM);
+    setShowModal(true);
+  };
 
   useEffect(() => {
     if (prefillBarcode) {
@@ -153,64 +159,88 @@ export default function Products() {
   };
 
   const handleBarcodeScanned = useCallback(
-    async (code) => {
+    async (rawCode, formatLabel) => {
+      const code = String(rawCode || '').trim();
       if (!scanTarget || !code) return;
 
+      if (import.meta.env.DEV) {
+        // eslint-disable-next-line no-console
+        console.debug('[Products] Barcode callback received:', { target: scanTarget.type, code, formatLabel });
+      }
+
       if (scanTarget.type === 'create') {
-        setScanFeedback({ type: 'success', message: `Checking barcode ${code}…` });
+        // Close scanner immediately and fill barcode in Add Product form FIRST
+        setScanTarget(null);
         try {
           const existing = await findProductByBarcode(code);
           if (existing) {
             playErrorTone();
-            setScanFeedback({
-              type: 'error',
-              message: `Already added: "${existing.product_name}". Opening editor…`
-            });
-            setTimeout(() => {
-              setScanTarget(null);
-              openEdit(existing);
-            }, 600);
+            setError(`This barcode is already registered to another product ("${existing.product_name}").`);
+            openEdit(existing);
             return;
           }
         } catch (err) {
-          setScanFeedback({ type: 'error', message: formatSupabaseError(err, 'Lookup error — opening form.') });
+          setError(formatSupabaseError(err, 'Could not verify duplicate barcode — please double-check before saving.'));
         }
-
         playScanBeep();
-        setScanTarget(null);
+        setSuccess(`Scanned barcode: ${code}`);
         startNewProductFromBarcode(code);
         return;
       }
 
       if (scanTarget.type === 'primary') {
-        playScanBeep();
-        setForm((prev) => ({ ...prev, barcode: code }));
         setScanTarget(null);
+        try {
+          const existing = await findProductByBarcode(code);
+          if (existing && (!editing || existing.id !== editing.id)) {
+            playErrorTone();
+            setError(`This barcode is already registered to another product ("${existing.product_name}").`);
+            return;
+          }
+        } catch {
+          // Proceed and let Supabase UNIQUE constraint guard on save
+        }
+        playScanBeep();
+        setError('');
+        setForm((prev) => ({ ...prev, barcode: code }));
+        if (!editing && !form.product_name.trim()) {
+          lookupProductNameAsync(code);
+        }
         return;
       }
 
       if (scanTarget.type === 'alternate') {
-        playScanBeep();
-        setForm((prev) => ({ ...prev, alternate_barcode: code }));
         setScanTarget(null);
+        try {
+          const existing = await findProductByBarcode(code);
+          if (existing && (!editing || existing.id !== editing.id)) {
+            playErrorTone();
+            setError(`This barcode is already registered to another product ("${existing.product_name}").`);
+            return;
+          }
+        } catch {
+          // Proceed and let Supabase UNIQUE constraint guard on save
+        }
+        playScanBeep();
+        setError('');
+        setForm((prev) => ({ ...prev, alternate_barcode: code }));
         return;
       }
 
       if (scanTarget.type === 'extra' && scanTarget.productId) {
+        setScanTarget(null);
         try {
           await addExtraBarcode(scanTarget.productId, code);
           playScanBeep();
-          setScanFeedback({ type: 'success', message: `Added barcode ${code}.` });
-          setScanTarget(null);
           setSuccess(`Added extra barcode "${code}".`);
           await loadData();
         } catch (err) {
           playErrorTone();
-          setScanFeedback({ type: 'error', message: formatSupabaseError(err, 'Barcode already exists.') });
+          setError(formatSupabaseError(err, 'This barcode is already registered to another product.'));
         }
       }
     },
-    [scanTarget, loadData, startNewProductFromBarcode]
+    [scanTarget, editing, form.product_name, loadData, startNewProductFromBarcode, lookupProductNameAsync]
   );
 
   // Support USB / Bluetooth HID barcode scanners directly on Products page
@@ -318,15 +348,25 @@ export default function Products() {
           <h1 className="h5 fw-bold mb-0">Products & Barcodes</h1>
           <div className="small text-muted">Scan barcode → auto-fills product name → enter price → saves instantly.</div>
         </div>
-        <button
-          type="button"
-          className="btn rr-btn-primary px-3 d-flex align-items-center gap-2"
-          style={{ minHeight: 46 }}
-          onClick={() => openScanner({ type: 'create' })}
-        >
-          <i className="bi bi-upc-scan fs-5" />
-          <span>Scan to Add Product</span>
-        </button>
+        <div className="d-flex gap-2">
+          <button
+            type="button"
+            className="btn rr-btn-primary px-3 d-flex align-items-center gap-2"
+            style={{ minHeight: 46 }}
+            onClick={() => openScanner({ type: 'create' })}
+          >
+            <i className="bi bi-upc-scan fs-5" />
+            <span>Scan to Add Product</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-outline-success px-3 fw-semibold rounded-3"
+            style={{ minHeight: 46 }}
+            onClick={openAddModal}
+          >
+            Add Product
+          </button>
+        </div>
       </div>
 
       {success && <div className="alert alert-success small fw-semibold py-2 mb-2">{success}</div>}
@@ -546,22 +586,43 @@ export default function Products() {
                     />
                   </div>
 
-                  <div className="col-6">
-                    <label className="form-label small fw-semibold mb-1">Primary Barcode</label>
-                    <div className="input-group input-group-sm">
-                      <input type="text" readOnly className="form-control bg-light fw-semibold" value={form.barcode} />
-                      <button type="button" className="btn btn-outline-success" onClick={() => openScanner({ type: 'primary' })}>
-                        <i className="bi bi-camera" />
+                  <div className="col-12">
+                    <label className="form-label small fw-semibold mb-1">Primary Barcode *</label>
+                    <div className="input-group">
+                      <input
+                        id="product-barcode-input"
+                        type="text"
+                        readOnly
+                        required={!editing}
+                        className="form-control rr-touch-input bg-light fw-bold"
+                        placeholder="Tap Scan Barcode →"
+                        value={form.barcode}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-success fw-semibold px-3"
+                        onClick={() => openScanner({ type: 'primary' })}
+                      >
+                        <i className="bi bi-camera-fill me-1" /> Scan Barcode
                       </button>
                     </div>
                   </div>
-                  <div className="col-6">
-                    <label className="form-label small fw-semibold mb-1">Alt Barcode</label>
+                  <div className="col-12">
+                    <label className="form-label small fw-semibold mb-1">Alternate Barcode (Optional)</label>
                     <div className="input-group input-group-sm">
-                      <input type="text" readOnly className="form-control bg-light" value={form.alternate_barcode} />
+                      <input type="text" readOnly className="form-control bg-light" placeholder="Tap Scan →" value={form.alternate_barcode} />
                       <button type="button" className="btn btn-outline-success" onClick={() => openScanner({ type: 'alternate' })}>
-                        <i className="bi bi-camera" />
+                        <i className="bi bi-camera me-1" /> Scan
                       </button>
+                      {form.alternate_barcode && (
+                        <button
+                          type="button"
+                          className="btn btn-outline-secondary"
+                          onClick={() => setForm((prev) => ({ ...prev, alternate_barcode: '' }))}
+                        >
+                          ×
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -607,6 +668,8 @@ export default function Products() {
         onClose={() => setScanTarget(null)}
         onScan={handleBarcodeScanned}
         lastFeedback={scanFeedback}
+        singleShot
+        title={scanTarget?.type === 'alternate' ? 'Scan Alternate Barcode' : scanTarget?.type === 'extra' ? 'Scan Extra Barcode' : 'Scan Product Barcode'}
       />
     </AppLayout>
   );
